@@ -1,0 +1,9 @@
+Analysis,P-value,Result
+Randomisation - City,0.4924894781041237,No significant imbalance
+Randomisation - Signup Month,0.08916790082431274,No significant imbalance
+Conversion Rate,0.3772794577213896,Not statistically significant
+Night Order Frequency,1.6609750493178342e-10,Statistically significant
+Customer-level AOV,0.8844623442198324,Not statistically significant
+Variable Contribution,5.502783936402812e-48,Statistically significant decrease
+Weekly Treatment Interaction,5.3950434096720415e-12,Check whether treatment effects vary by week
+Weekly Treatment Trend,5.3676753136370784e-14,Significant declining treatment effect
