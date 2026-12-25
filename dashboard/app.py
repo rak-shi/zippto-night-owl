@@ -1,16 +1,17 @@
 
 from pathlib import Path
 from datetime import timedelta
-import json
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from src.data_pipeline import load_assessment_data
+
 
 # ============================================================
-# 1. PAGE CONFIGURATION
+# 1. APPLICATION CONFIGURATION
 # ============================================================
 
 st.set_page_config(
@@ -35,32 +36,7 @@ CITY_ALIASES = {
 }
 
 
-# ============================================================
-# 2. PROJECT PATHS
-# ============================================================
-
-PROJECT_DIR = Path(__file__).resolve().parents[1]
-
-RAW_DIR = PROJECT_DIR / "data" / "raw"
-PROCESSED_DIR = PROJECT_DIR / "data" / "processed"
-REPORTS_DIR = PROJECT_DIR / "reports"
-
-ORDERS_FILE = PROCESSED_DIR / "orders_delivered.csv"
-ALL_ORDERS_FILE = PROCESSED_DIR / "orders_stage1.csv"
-
-ASSIGNMENT_FILE = RAW_DIR / "experiment_assignment.csv"
-RIDER_COST_FILE = RAW_DIR / "cost_rider_by_hour.csv"
-COST_FILE = RAW_DIR / "cost_sheet.json"
-STORE_FILE = RAW_DIR / "stores.csv"
-CUSTOMER_FILE = RAW_DIR / "customers.csv"
-
-
-# ============================================================
-# 3. HELPER FUNCTIONS
-# ============================================================
-
 def clean_city(value):
-
     if pd.isna(value):
         return None
 
@@ -72,314 +48,18 @@ def clean_city(value):
     )
 
 
-def prepare_timestamps(df):
-
-    df = df.copy()
-
-    df["created_at_ist"] = pd.to_datetime(
-        df["created_at_ist"],
-        errors="coerce",
-        utc=True
-    ).dt.tz_convert("Asia/Kolkata")
-
-    if df["created_at_ist"].isna().any():
-        raise ValueError(
-            "Some timestamps could not be converted to IST."
-        )
-
-    df["order_date"] = (
-        df["created_at_ist"].dt.date
-    )
-
-    df["order_hour"] = (
-        df["created_at_ist"].dt.hour
-    )
-
-    df["week_start"] = (
-        df["created_at_ist"].dt.normalize()
-        - pd.to_timedelta(
-            df["created_at_ist"].dt.day_of_week,
-            unit="D"
-        )
-    ).dt.date
-
-    df["is_night"] = (
-        df["order_hour"].between(0, 3)
-    )
-
-    conditions = [
-        df["order_hour"].between(0, 3),
-        df["order_hour"].isin([4, 5, 22, 23])
-    ]
-
-    choices = [
-        "Night (00-03)",
-        "Shoulder (04-05, 22-23)"
-    ]
-
-    df["hour_band"] = np.select(
-        conditions,
-        choices,
-        default="Day (06-21)"
-    )
-
-    return df
-
-
 # ============================================================
-# 4. LOAD DATA
+# 2. LOAD OFFICIAL ASSESSMENT DATA
 # ============================================================
 
-@st.cache_data(show_spinner="Loading Zippto data...")
-
+@st.cache_data(
+    ttl=86400,
+    show_spinner="Loading and preparing Zippto dataset..."
+)
 def load_data():
 
-    required_files = [
-        ORDERS_FILE,
-        ALL_ORDERS_FILE,
-        ASSIGNMENT_FILE,
-        RIDER_COST_FILE,
-        COST_FILE,
-        STORE_FILE,
-        CUSTOMER_FILE
-    ]
+    return load_assessment_data()
 
-    missing_files = [
-        str(path)
-        for path in required_files
-        if not path.exists()
-    ]
-
-    if missing_files:
-        raise FileNotFoundError(
-            "Missing files:\n" + "\n".join(missing_files)
-        )
-
-    # Load delivered orders
-    orders = pd.read_csv(
-        ORDERS_FILE,
-        low_memory=False
-    )
-
-    # Load all cleaned orders, including refunds and cancellations
-    all_orders = pd.read_csv(
-        ALL_ORDERS_FILE,
-        low_memory=False
-    )
-
-    # Load master data
-    assignments = pd.read_csv(ASSIGNMENT_FILE)
-
-    rider_costs = pd.read_csv(RIDER_COST_FILE)
-
-    stores = pd.read_csv(STORE_FILE)
-
-    customers = pd.read_csv(CUSTOMER_FILE)
-
-    with open(COST_FILE, "r", encoding="utf-8") as file:
-        cost_sheet = json.load(file)
-
-    # --------------------------------------------------------
-    # ORDER DATA
-    # --------------------------------------------------------
-
-    orders = prepare_timestamps(orders)
-    all_orders = prepare_timestamps(all_orders)
-
-    if "city_clean" not in orders.columns:
-        orders["city_clean"] = orders["city"].apply(clean_city)
-    else:
-        orders["city_clean"] = orders["city_clean"].apply(clean_city)
-
-    if "city_clean" not in all_orders.columns:
-        all_orders["city_clean"] = (
-            all_orders["city"].apply(clean_city)
-        )
-    else:
-        all_orders["city_clean"] = (
-            all_orders["city_clean"].apply(clean_city)
-        )
-
-    financial_columns = [
-        "gmv",
-        "discount",
-        "delivery_fee",
-        "promised_minutes",
-        "delivered_minutes"
-    ]
-
-    for column in financial_columns:
-
-        orders[column] = pd.to_numeric(
-            orders[column],
-            errors="coerce"
-        )
-
-    # --------------------------------------------------------
-    # EXPERIMENT ASSIGNMENTS
-    # --------------------------------------------------------
-
-    assignments["assigned_at"] = pd.to_datetime(
-        assignments["assigned_at"],
-        errors="coerce"
-    ).dt.date
-
-    if assignments["customer_id"].duplicated().any():
-        raise ValueError(
-            "Duplicate customer experiment assignments found."
-        )
-
-    orders = orders.merge(
-        assignments[
-            [
-                "customer_id",
-                "experiment_group",
-                "assigned_at"
-            ]
-        ],
-        on="customer_id",
-        how="left",
-        validate="many_to_one"
-    )
-
-    orders["experiment_group"] = (
-        orders["experiment_group"].fillna("not_assigned")
-    )
-
-    # Historical orders cannot be attributed to experiment groups.
-    pre_experiment = (
-        orders["order_date"] < LAUNCH_DATE
-    )
-
-    before_assignment = (
-        orders["assigned_at"].notna()
-        & (
-            orders["order_date"]
-            < orders["assigned_at"]
-        )
-    )
-
-    orders.loc[
-        pre_experiment | before_assignment,
-        "experiment_group"
-    ] = "pre_experiment"
-
-    # --------------------------------------------------------
-    # RIDER COSTS
-    # --------------------------------------------------------
-
-    rider_costs["hour"] = pd.to_numeric(
-        rider_costs["hour"],
-        errors="coerce"
-    )
-
-    rider_costs["rider_cost_per_order"] = pd.to_numeric(
-        rider_costs["rider_cost_per_order"],
-        errors="coerce"
-    )
-
-    orders = orders.merge(
-        rider_costs[
-            ["hour", "rider_cost_per_order"]
-        ],
-        left_on="order_hour",
-        right_on="hour",
-        how="left",
-        validate="many_to_one"
-    )
-
-    if orders["rider_cost_per_order"].isna().any():
-        raise ValueError(
-            "Missing rider cost for one or more order hours."
-        )
-
-    # --------------------------------------------------------
-    # COST CALCULATIONS
-    # --------------------------------------------------------
-
-    gross_margin = float(
-        cost_sheet["gross_margin_on_goods"]
-    )
-
-    packaging_cost = float(
-        cost_sheet["packaging_cost_per_order"]
-    )
-
-    orders["net_revenue"] = (
-        gross_margin
-        * (orders["gmv"] - orders["discount"])
-        + orders["delivery_fee"]
-    )
-
-    orders["variable_contribution"] = (
-        orders["net_revenue"]
-        - orders["rider_cost_per_order"]
-        - packaging_cost
-    )
-
-    # --------------------------------------------------------
-    # ON-TIME DELIVERY
-    # --------------------------------------------------------
-
-    valid_delivery = (
-        orders["delivered_minutes"].notna()
-        & orders["promised_minutes"].notna()
-    )
-
-    orders["on_time"] = pd.Series(
-        pd.NA,
-        index=orders.index,
-        dtype="boolean"
-    )
-
-    orders.loc[valid_delivery, "on_time"] = (
-        orders.loc[
-            valid_delivery, "delivered_minutes"
-        ]
-        <=
-        orders.loc[
-            valid_delivery, "promised_minutes"
-        ]
-    )
-
-    # --------------------------------------------------------
-    # STORE MASTER
-    # --------------------------------------------------------
-
-    stores["city_clean"] = (
-        stores["city"].apply(clean_city)
-    )
-
-    stores["night_enabled"] = (
-        stores["night_enabled"]
-        .astype(str)
-        .str.strip()
-        .str.lower()
-        .isin(["true", "1", "yes", "y"])
-    )
-
-    # --------------------------------------------------------
-    # CUSTOMER MASTER
-    # --------------------------------------------------------
-
-    customers["city_clean"] = (
-        customers["city"].apply(clean_city)
-    )
-
-    return (
-        orders,
-        all_orders,
-        assignments,
-        rider_costs,
-        stores,
-        customers,
-        cost_sheet
-    )
-
-
-# ============================================================
-# 5. LOAD APPLICATION DATA
-# ============================================================
 
 try:
 
@@ -395,37 +75,119 @@ try:
 
 except Exception as error:
 
-    st.error(f"Unable to load data: {error}")
+    st.error("Unable to load the Zippto assessment dataset.")
+
+    st.exception(error)
+
     st.stop()
 
 
+# Work on copies so that Streamlit reruns do not mutate
+# the cached source data.
+
+orders = orders.copy()
+all_orders = all_orders.copy()
+assignments = assignments.copy()
+stores = stores.copy()
+customers = customers.copy()
+
+
 # ============================================================
-# 6. HEADER
+# 3. VALIDATE DATA
+# ============================================================
+
+required_order_columns = [
+    "order_id",
+    "customer_id",
+    "store_id",
+    "city_clean",
+    "created_at_ist",
+    "order_date",
+    "order_hour",
+    "week_start",
+    "hour_band",
+    "is_night",
+    "gmv",
+    "discount",
+    "delivery_fee",
+    "rider_cost_per_order",
+    "variable_contribution",
+    "experiment_group",
+    "assigned_at"
+]
+
+missing_columns = [
+    column
+    for column in required_order_columns
+    if column not in orders.columns
+]
+
+if missing_columns:
+
+    st.error(
+        f"Missing required order columns: {missing_columns}"
+    )
+
+    st.stop()
+
+
+if not orders["order_id"].is_unique:
+
+    st.error("Duplicate order IDs exist in the delivered dataset.")
+
+    st.stop()
+
+
+if "night_enabled" not in stores.columns:
+
+    st.error("Night-enabled store information is missing.")
+
+    st.stop()
+
+
+# Standardise customer and store city names
+
+customers["city_clean"] = (
+    customers["city"].apply(clean_city)
+)
+
+stores["city_clean"] = (
+    stores["city"].apply(clean_city)
+)
+
+
+# ============================================================
+# 4. HEADER
 # ============================================================
 
 st.title("🌙 Zippto Night Owl Analytics")
 
-st.caption(
+st.markdown(
     "Late-night delivery performance, customer behaviour "
-    "and unit economics"
+    "and unit economics."
 )
 
 st.caption(
     "Data period: August–November 2026 | "
-    "Night service launch: 28 September 2026"
+    "Night service launched: 28 September 2026"
 )
 
 st.divider()
 
 
 # ============================================================
-# 7. SIDEBAR FILTERS
+# 5. SIDEBAR FILTERS
 # ============================================================
 
 st.sidebar.title("Dashboard Filters")
 
+st.sidebar.caption(
+    "Choose the city, time period and experiment group "
+    "to explore performance."
+)
+
 city_options = sorted(
-    orders["city_clean"].dropna().unique()
+    orders["city_clean"].dropna().unique().tolist()
 )
 
 hour_options = [
@@ -434,11 +196,15 @@ hour_options = [
     "Day (06-21)"
 ]
 
+# Use the complete cleaned dataset for week options.
+# This retains the final partial week even when it has
+# no delivered orders.
+
 week_options = sorted(
-    all_orders["week_start"].dropna().unique()
+    all_orders["week_start"].dropna().unique().tolist()
 )
 
-preferred_groups = [
+group_priority = [
     "pre_experiment",
     "control",
     "free_delivery",
@@ -447,32 +213,34 @@ preferred_groups = [
 
 group_options = [
     group
-    for group in preferred_groups
+    for group in group_priority
     if group in orders["experiment_group"].unique()
 ]
 
 selected_cities = st.sidebar.multiselect(
     "Select City",
-    city_options,
+    options=city_options,
     default=city_options
 )
 
 selected_hours = st.sidebar.multiselect(
     "Select Hour Band",
-    hour_options,
+    options=hour_options,
     default=hour_options
 )
 
 selected_weeks = st.sidebar.multiselect(
     "Select Week",
-    week_options,
+    options=week_options,
     default=week_options,
-    format_func=lambda x: pd.Timestamp(x).strftime("%d %b %Y")
+    format_func=lambda value: pd.Timestamp(
+        value
+    ).strftime("%d %b %Y")
 )
 
 selected_groups = st.sidebar.multiselect(
     "Select Experiment Group",
-    group_options,
+    options=group_options,
     default=group_options
 )
 
@@ -484,37 +252,19 @@ if (
 ):
 
     st.warning(
-        "Please select at least one value in every filter."
+        "Please select at least one option in each filter."
     )
 
     st.stop()
 
 
 # ============================================================
-# 8. APPLY FILTERS
+# 6. CREATE SELECTED OPERATING DATE RANGE
 # ============================================================
 
-filtered = orders[
-    orders["city_clean"].isin(selected_cities)
-    & orders["hour_band"].isin(selected_hours)
-    & orders["week_start"].isin(selected_weeks)
-    & orders["experiment_group"].isin(selected_groups)
-].copy()
-
-if filtered.empty:
-
-    st.warning(
-        "No orders found for the selected filters."
-    )
-
-    st.stop()
-
-
-# ============================================================
-# 9. SELECTED OPERATING DATES
-# ============================================================
-
-maximum_date = all_orders["order_date"].max()
+maximum_data_date = max(
+    all_orders["order_date"].dropna()
+)
 
 selected_operating_dates = set()
 
@@ -524,26 +274,39 @@ for week in selected_weeks:
 
     for offset in range(7):
 
-        current_date = week_start + timedelta(days=offset)
+        current_date = (
+            week_start + timedelta(days=offset)
+        )
 
         if (
             LAUNCH_DATE
             <= current_date
-            <= maximum_date
+            <= maximum_data_date
         ):
 
-            selected_operating_dates.add(current_date)
+            selected_operating_dates.add(
+                current_date
+            )
 
 selected_operating_dates = sorted(
     selected_operating_dates
 )
 
+if not selected_operating_dates:
+
+    st.warning(
+        "The selected weeks do not contain any "
+        "night-service operating dates."
+    )
+
+    st.stop()
+
 
 # ============================================================
-# 10. NIGHT STORE COST CALCULATION
+# 7. PREPARE NIGHT-ENABLED STORES
 # ============================================================
 
-night_cost_per_store = float(
+night_store_cost_per_night = float(
     cost_sheet[
         "night_store_cost_per_store_per_night_inr"
     ]
@@ -558,6 +321,10 @@ calendar = pd.DataFrame({
     "order_date": selected_operating_dates
 })
 
+
+# Every enabled store is paired with every selected
+# operating night, even when there were no orders.
+
 store_night_calendar = night_stores[
     ["store_id", "city_clean"]
 ].merge(
@@ -565,8 +332,10 @@ store_night_calendar = night_stores[
     how="cross"
 )
 
-# Count actual night orders of every status.
-# This is used to identify zero-order store-nights.
+
+# ============================================================
+# 8. VALIDATE STORE-NIGHT ACTIVITY
+# ============================================================
 
 actual_night_activity = all_orders[
     all_orders["is_night"]
@@ -576,17 +345,47 @@ actual_night_activity = all_orders[
     & all_orders["city_clean"].isin(
         selected_cities
     )
+    & (
+        all_orders["status"]
+        .astype(str)
+        .str.upper()
+        != "REFUNDED"
+    )
 ].copy()
 
-store_night_activity = (
+# Refund rows are not separate order placements.
+# Cancelled orders still represent an order attempt.
+
+order_activity = (
     actual_night_activity
     .groupby(["store_id", "order_date"])
     .size()
     .reset_index(name="orders_placed")
 )
 
+delivered_activity = (
+    orders[
+        orders["is_night"]
+        & orders["order_date"].isin(
+            selected_operating_dates
+        )
+        & orders["city_clean"].isin(
+            selected_cities
+        )
+    ]
+    .groupby(["store_id", "order_date"])
+    .size()
+    .reset_index(name="delivered_orders")
+)
+
 store_night_calendar = store_night_calendar.merge(
-    store_night_activity,
+    order_activity,
+    on=["store_id", "order_date"],
+    how="left"
+)
+
+store_night_calendar = store_night_calendar.merge(
+    delivered_activity,
     on=["store_id", "order_date"],
     how="left"
 )
@@ -597,11 +396,29 @@ store_night_calendar["orders_placed"] = (
     .astype(int)
 )
 
-zero_order_store_nights = int(
-    (store_night_calendar["orders_placed"] == 0).sum()
+store_night_calendar["delivered_orders"] = (
+    store_night_calendar["delivered_orders"]
+    .fillna(0)
+    .astype(int)
 )
 
-# Every enabled store incurs the operating cost every night.
+zero_order_store_nights = int(
+    (
+        store_night_calendar["orders_placed"] == 0
+    ).sum()
+)
+
+zero_delivered_store_nights = int(
+    (
+        store_night_calendar["delivered_orders"] == 0
+    ).sum()
+)
+
+
+# ============================================================
+# 9. CALCULATE FIXED NIGHT-STORE COSTS
+# ============================================================
+
 store_cost_summary = (
     store_night_calendar
     .groupby("city_clean")
@@ -610,51 +427,24 @@ store_cost_summary = (
         store_nights=("store_id", "count"),
         zero_order_nights=(
             "orders_placed",
-            lambda x: (x == 0).sum()
+            lambda values: (values == 0).sum()
+        ),
+        zero_delivered_nights=(
+            "delivered_orders",
+            lambda values: (values == 0).sum()
         )
     )
     .reset_index()
 )
-# Compare store-nights with no orders versus
-# store-nights with no delivered orders.
-
-delivered_activity = (
-    orders[
-        orders["is_night"]
-        & orders["order_date"].isin(selected_operating_dates)
-    ]
-    .groupby(["store_id", "order_date"])
-    .size()
-    .reset_index(name="delivered_orders")
-)
-
-calendar_check = store_night_calendar.merge(
-    delivered_activity,
-    on=["store_id", "order_date"],
-    how="left"
-)
-
-calendar_check["delivered_orders"] = (
-    calendar_check["delivered_orders"].fillna(0)
-)
-
-print(
-    "Store-nights with zero orders:",
-    (calendar_check["orders_placed"] == 0).sum()
-)
-
-print(
-    "Store-nights with zero delivered orders:",
-    (calendar_check["delivered_orders"] == 0).sum()
-)
 
 store_cost_summary["night_store_cost"] = (
     store_cost_summary["store_nights"]
-    * night_cost_per_store
+    * night_store_cost_per_night
 )
 
-# Delivered night orders are the denominator for allocating
-# fixed store costs to the delivered-order economics.
+
+# Count delivered night orders across the complete company
+# population, not only the currently selected experiment group.
 
 company_night_orders = orders[
     orders["is_night"]
@@ -679,66 +469,28 @@ store_cost_summary["company_night_orders"] = (
     .astype(int)
 )
 
+
+# Allocate fixed city costs across all delivered night orders
+# within the selected city and operating-date scope.
+
 store_cost_summary["fixed_cost_per_night_order"] = np.where(
     store_cost_summary["company_night_orders"] > 0,
+
     store_cost_summary["night_store_cost"]
     / store_cost_summary["company_night_orders"],
+
     0
 )
 
 store_cost_summary["unallocated_store_cost"] = np.where(
     store_cost_summary["company_night_orders"] == 0,
+
     store_cost_summary["night_store_cost"],
+
     0
 )
-# Cost allocation validation
 
-with st.expander("Cost Allocation Validation"):
 
-    st.write("Launch date:", LAUNCH_DATE)
-
-    st.write(
-        "Last date in cleaned dataset:",
-        maximum_date
-    )
-
-    st.write(
-        "Selected operating dates:",
-        len(selected_operating_dates)
-    )
-
-    st.write(
-        "First operating date:",
-        min(selected_operating_dates)
-        if selected_operating_dates else None
-    )
-
-    st.write(
-        "Last operating date:",
-        max(selected_operating_dates)
-        if selected_operating_dates else None
-    )
-
-    st.write(
-        "Night-enabled stores:",
-        len(night_stores)
-    )
-
-    st.write(
-        "Total store-night records:",
-        len(store_night_calendar)
-    )
-
-    st.write(
-        "Dashboard night-store cost:",
-        store_cost_summary["night_store_cost"].sum()
-    )
-
-    st.dataframe(
-        store_cost_summary,
-        width="stretch",
-        hide_index=True
-    )
 fixed_cost_lookup = dict(
     zip(
         store_cost_summary["city_clean"],
@@ -746,22 +498,34 @@ fixed_cost_lookup = dict(
     )
 )
 
-# Add allocated fixed costs to the complete delivered dataset.
-# This is the shared cost allocation used by all later sections.
+
+# ============================================================
+# 10. CALCULATE FULLY LOADED CONTRIBUTION
+# ============================================================
+
+# Calculate the cost allocation on a fresh copy of the
+# full delivered dataset.
 
 orders["allocated_night_store_cost"] = 0.0
 
-night_mask = (
+allocation_mask = (
     orders["is_night"]
-    & orders["order_date"].isin(selected_operating_dates)
-    & orders["city_clean"].isin(selected_cities)
+    & orders["order_date"].isin(
+        selected_operating_dates
+    )
+    & orders["city_clean"].isin(
+        selected_cities
+    )
 )
 
 orders.loc[
-    night_mask,
+    allocation_mask,
     "allocated_night_store_cost"
 ] = (
-    orders.loc[night_mask, "city_clean"]
+    orders.loc[
+        allocation_mask,
+        "city_clean"
+    ]
     .map(fixed_cost_lookup)
     .fillna(0)
 )
@@ -771,7 +535,11 @@ orders["fully_loaded_contribution"] = (
     - orders["allocated_night_store_cost"]
 )
 
-# Update filtered data after cost allocation
+
+# ============================================================
+# 11. APPLY DASHBOARD FILTERS
+# ============================================================
+
 filtered = orders[
     orders["city_clean"].isin(selected_cities)
     & orders["hour_band"].isin(selected_hours)
@@ -780,12 +548,16 @@ filtered = orders[
 ].copy()
 
 if filtered.empty:
-    st.warning("No records found after applying the filters.")
+
+    st.warning(
+        "No delivered orders match the selected filters."
+    )
+
     st.stop()
 
 
 # ============================================================
-# 11. KPI CALCULATIONS
+# 12. KPI CALCULATIONS
 # ============================================================
 
 total_orders = filtered["order_id"].nunique()
@@ -794,33 +566,36 @@ total_gmv = filtered["gmv"].sum()
 
 average_order_value = (
     total_gmv / total_orders
-    if total_orders else 0
+    if total_orders > 0 else 0
 )
 
 variable_contribution_per_order = (
     filtered["variable_contribution"].sum()
     / total_orders
-    if total_orders else 0
+    if total_orders > 0 else 0
 )
 
 fully_loaded_contribution_per_order = (
     filtered["fully_loaded_contribution"].sum()
     / total_orders
-    if total_orders else 0
+    if total_orders > 0 else 0
 )
 
-customer_orders = (
+customer_order_counts = (
     filtered.groupby("customer_id")["order_id"]
     .nunique()
 )
 
 repeat_rate = (
-    (customer_orders >= 2).mean() * 100
-    if len(customer_orders) else 0
+    (customer_order_counts >= 2).mean() * 100
+    if len(customer_order_counts) > 0 else 0
 )
 
 valid_delivery = filtered.dropna(
-    subset=["delivered_minutes", "promised_minutes"]
+    subset=[
+        "delivered_minutes",
+        "promised_minutes"
+    ]
 )
 
 on_time_percentage = (
@@ -828,24 +603,24 @@ on_time_percentage = (
         valid_delivery["delivered_minutes"]
         <= valid_delivery["promised_minutes"]
     ).mean() * 100
-    if len(valid_delivery) else 0
+    if len(valid_delivery) > 0 else 0
 )
 
-total_store_cost = store_cost_summary[
-    "night_store_cost"
-].sum()
+total_night_store_cost = (
+    store_cost_summary["night_store_cost"].sum()
+)
 
-allocated_store_cost = filtered[
-    "allocated_night_store_cost"
-].sum()
+allocated_store_cost = (
+    filtered["allocated_night_store_cost"].sum()
+)
 
-unallocated_store_cost = store_cost_summary[
-    "unallocated_store_cost"
-].sum()
+unallocated_store_cost = (
+    store_cost_summary["unallocated_store_cost"].sum()
+)
 
 
 # ============================================================
-# 12. KPI DISPLAY
+# 13. KPI DISPLAY
 # ============================================================
 
 st.subheader("Business Performance")
@@ -885,32 +660,35 @@ kpi_row2[2].metric(
 )
 
 st.caption(
-    f"Variable contribution per order: ₹{variable_contribution_per_order:,.2f}"
+    f"Variable contribution per order: "
+    f"₹{variable_contribution_per_order:,.2f}"
 )
 
 st.caption(
-    f"Total night-store cost: ₹{total_store_cost:,.2f} | "
-    f"Cost allocated to filtered orders: ₹{allocated_store_cost:,.2f}"
+    f"Night-store cost pool: ₹{total_night_store_cost:,.2f} | "
+    f"Allocated to filtered orders: "
+    f"₹{allocated_store_cost:,.2f}"
 )
 
 st.caption(
-    f"Zero-order store-nights included: "
-    f"{zero_order_store_nights:,}"
+    f"Zero-order store-nights: {zero_order_store_nights:,} | "
+    f"Zero-delivered store-nights: "
+    f"{zero_delivered_store_nights:,}"
 )
 
 if unallocated_store_cost > 0:
 
     st.warning(
-        f"₹{unallocated_store_cost:,.2f} could not be allocated "
-        "because no delivered night orders existed in the "
-        "corresponding city and period."
+        f"₹{unallocated_store_cost:,.2f} of night-store costs "
+        "could not be allocated because there were no "
+        "delivered night orders in the relevant city."
     )
 
 st.divider()
 
 
 # ============================================================
-# 13. WEEKLY ORDER TREND
+# 14. WEEKLY ORDER TREND
 # ============================================================
 
 st.subheader("Weekly Order Trend")
@@ -949,7 +727,7 @@ st.plotly_chart(
 
 
 # ============================================================
-# 14. CITY PERFORMANCE
+# 15. CITY PERFORMANCE
 # ============================================================
 
 st.subheader("City Performance")
@@ -960,7 +738,7 @@ city_data = (
     .agg(
         total_orders=("order_id", "nunique"),
         total_gmv=("gmv", "sum"),
-        contribution=(
+        total_contribution=(
             "fully_loaded_contribution",
             "sum"
         )
@@ -969,7 +747,7 @@ city_data = (
 )
 
 city_data["contribution_per_order"] = (
-    city_data["contribution"]
+    city_data["total_contribution"]
     / city_data["total_orders"]
 )
 
@@ -1003,7 +781,7 @@ st.dataframe(
 
 
 # ============================================================
-# 15. CONTRIBUTION BY HOUR BAND
+# 16. CONTRIBUTION BY HOUR BAND
 # ============================================================
 
 st.subheader("Contribution Margin by Hour Band")
@@ -1019,11 +797,11 @@ hour_data = (
     .groupby("hour_band")
     .agg(
         total_orders=("order_id", "nunique"),
-        total_variable_contribution=(
+        variable_contribution=(
             "variable_contribution",
             "sum"
         ),
-        allocated_store_cost=(
+        store_cost=(
             "allocated_night_store_cost",
             "sum"
         ),
@@ -1078,19 +856,19 @@ st.dataframe(
 
 
 # ============================================================
-# 16. NIGHT STORE COST BREAKDOWN
+# 17. NIGHT STORE COST BREAKDOWN
 # ============================================================
 
 st.subheader("Night Store Operating Costs")
 
 st.caption(
-    "Every night-enabled store is charged ₹2,300 per operating night, "
-    "including store-nights with no orders."
+    "Each night-enabled store incurs ₹2,300 per operating night. "
+    "Costs are included even when a store receives no orders."
 )
 
 st.metric(
     "Total Night Store Cost",
-    f"₹{total_store_cost:,.2f}"
+    f"₹{total_night_store_cost:,.2f}"
 )
 
 st.dataframe(
@@ -1101,7 +879,7 @@ st.dataframe(
 
 
 # ============================================================
-# 17. EXPERIMENT GROUP PERFORMANCE
+# 18. EXPERIMENT PERFORMANCE
 # ============================================================
 
 st.subheader("Night Experiment Performance")
@@ -1110,17 +888,21 @@ if "Night (00-03)" not in selected_hours:
 
     st.info(
         "Select Night (00-03) in the hour-band filter "
-        "to view experiment performance."
+        "to display experiment results."
     )
 
 else:
 
-    # Customer-level assignment population.
-    # Non-buyers remain in the denominator.
+    # --------------------------------------------------------
+    # Assigned-user population
+    # --------------------------------------------------------
 
     assigned_population = assignments.merge(
         customers[
-            ["customer_id", "city_clean"]
+            [
+                "customer_id",
+                "city_clean"
+            ]
         ],
         on="customer_id",
         how="left",
@@ -1129,45 +911,63 @@ else:
 
     assigned_population = assigned_population[
         assigned_population["assigned_at"].notna()
-        & (assigned_population["assigned_at"] >= LAUNCH_DATE)
-        & assigned_population["city_clean"].isin(selected_cities)
-        & assigned_population["experiment_group"].isin(
-            ["control", "free_delivery"]
+        & (
+            assigned_population["assigned_at"]
+            >= LAUNCH_DATE
+        )
+        & assigned_population["city_clean"].isin(
+            selected_cities
         )
         & assigned_population["experiment_group"].isin(
-            selected_groups
+            ["control", "free_delivery"]
         )
     ].copy()
 
     assigned_counts = (
         assigned_population
         .groupby("experiment_group")
-        ["customer_id"]
-        .nunique()
-        .reset_index(name="assigned_users")
+        .agg(
+            assigned_users=("customer_id", "nunique")
+        )
+        .reset_index()
     )
 
-    # Only post-assignment night orders are experiment outcomes.
+    # --------------------------------------------------------
+    # Experiment orders after assignment
+    # --------------------------------------------------------
 
     experiment_orders = orders[
         orders["is_night"]
-        & (orders["order_date"] >= LAUNCH_DATE)
+        & (
+            orders["order_date"]
+            >= LAUNCH_DATE
+        )
         & orders["assigned_at"].notna()
-        & (orders["order_date"] >= orders["assigned_at"])
+        & (
+            orders["order_date"]
+            >= orders["assigned_at"]
+        )
         & orders["experiment_group"].isin(
             ["control", "free_delivery"]
         )
-        & orders["experiment_group"].isin(selected_groups)
-        & orders["city_clean"].isin(selected_cities)
-        & orders["week_start"].isin(selected_weeks)
+        & orders["experiment_group"].isin(
+            selected_groups
+        )
+        & orders["city_clean"].isin(
+            selected_cities
+        )
+        & orders["week_start"].isin(
+            selected_weeks
+        )
     ].copy()
 
-    if not assigned_counts.empty:
+    if assigned_counts.empty:
 
-        # IMPORTANT:
-        # fully_loaded_contribution was created on the main
-        # orders DataFrame before this subset was created.
-        # It therefore exists in experiment_orders.
+        st.info(
+            "No experiment customers match the selected cities."
+        )
+
+    else:
 
         experiment_metrics = (
             experiment_orders
@@ -1224,13 +1024,19 @@ else:
             np.nan
         )
 
-        experiment_data["variable_contribution_per_user"] = (
+        experiment_data[
+            "variable_contribution_per_user"
+        ] = (
             experiment_data["total_variable_contribution"]
             / experiment_data["assigned_users"]
         )
 
-        experiment_data["fully_loaded_contribution_per_user"] = (
-            experiment_data["total_fully_loaded_contribution"]
+        experiment_data[
+            "fully_loaded_contribution_per_user"
+        ] = (
+            experiment_data[
+                "total_fully_loaded_contribution"
+            ]
             / experiment_data["assigned_users"]
         )
 
@@ -1241,21 +1047,20 @@ else:
         )
 
         st.caption(
-            "Assigned-user denominators include non-buyers. "
-            "Historical orders are excluded. Store costs are "
-            "allocated using the full company night-order pool, "
-            "not just the selected experiment group."
+            "The denominator includes all assigned customers, "
+            "including non-buyers. Historical orders and "
+            "pre-assignment orders are excluded."
         )
 
-    else:
-
-        st.info(
-            "No assigned customers match the selected filters."
+        st.caption(
+            "Store costs are shared costs allocated using the "
+            "full company night-order population. They are not "
+            "charged entirely to a single experiment group."
         )
 
 
 # ============================================================
-# 18. ORDER-LEVEL DRILL-DOWN
+# 19. ORDER-LEVEL DRILL-DOWN
 # ============================================================
 
 st.divider()
@@ -1298,7 +1103,7 @@ with st.expander("View filtered order records"):
     )
 
     display_limit = st.selectbox(
-        "Maximum rows",
+        "Maximum rows to display",
         [100, 250, 500, 1000, 5000],
         index=1
     )
@@ -1309,20 +1114,28 @@ with st.expander("View filtered order records"):
 
         term = search_term.strip()
 
-        matches_order = (
+        order_matches = (
             detail_data["order_id"]
             .astype(str)
-            .str.contains(term, case=False, na=False)
+            .str.contains(
+                term,
+                case=False,
+                na=False
+            )
         )
 
-        matches_customer = (
+        customer_matches = (
             detail_data["customer_id"]
             .astype(str)
-            .str.contains(term, case=False, na=False)
+            .str.contains(
+                term,
+                case=False,
+                na=False
+            )
         )
 
         detail_data = detail_data[
-            matches_order | matches_customer
+            order_matches | customer_matches
         ]
 
     st.write(
@@ -1335,20 +1148,22 @@ with st.expander("View filtered order records"):
         hide_index=True
     )
 
-    csv_data = detail_data[detail_columns].to_csv(
+    download_csv = detail_data[
+        detail_columns
+    ].to_csv(
         index=False
     ).encode("utf-8")
 
     st.download_button(
-        "Download filtered orders CSV",
-        data=csv_data,
+        label="Download filtered orders CSV",
+        data=download_csv,
         file_name="zippto_filtered_orders.csv",
         mime="text/csv"
     )
 
 
 # ============================================================
-# 19. FOOTER
+# 20. FOOTER
 # ============================================================
 
 st.divider()
@@ -1358,7 +1173,8 @@ st.caption(
 )
 
 st.caption(
-    "Financial calculations follow the supplied cost sheet. "
+    "Source: Supplied Zippto assessment dataset. "
+    "Contribution calculations use the provided cost assumptions. "
     "Night-store costs include all operating store-nights, "
-    "including zero-order store-nights."
+    "including those with zero orders."
 )
